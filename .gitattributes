@@ -1,0 +1,18 @@
+* text=auto
+
+*.cpp text eol=lf
+*.h text eol=lf
+*.def text eol=lf
+*.cg text eol=lf
+*.md text eol=lf
+CMakeLists.txt text eol=lf
+
+*.ps1 text eol=crlf
+*.rc text eol=crlf
+*.manifest text eol=crlf
+README.txt text eol=crlf
+README_EN.txt text eol=crlf
+
+*.xom binary
+*.ico binary
+*.bmp binary

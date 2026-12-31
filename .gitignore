@@ -1,0 +1,28 @@
+# Build outputs
+build/
+out/
+.vs/
+*.obj
+*.pdb
+*.ilk
+*.exp
+*.lib
+*.ipdb
+*.iobj
+*.tlog
+*.log
+*.dmp
+
+# Release archives
+WUM_UltimatePatch.zip
+*.zip
+
+# Local configs & IDE files
+WUM.Patch.ini
+local.cfg
+*.user
+*.suo
+*.sln.docstates
+.vscode/
+Thumbs.db
+.DS_Store
