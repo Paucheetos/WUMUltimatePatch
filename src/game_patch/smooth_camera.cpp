@@ -32,6 +32,9 @@ namespace {
     constexpr DWORD VA_WEAPON_ACC_UPDATE     = 0x5941F0; // HRESULT __stdcall (WeaponAccessoryEntity* self, void* msg)
     constexpr DWORD VA_WORM_MARKER_SET_POS   = 0x48EC10; // void __thiscall (void* marker, const Vec3* pos)
     constexpr DWORD VA_PAYLOAD_UPDATE_POS    = 0x57B3B0; // void __thiscall (PayloadGraphicEntity*, uint32_t renderTimeMs)
+    constexpr DWORD VA_ENTITY_LOOKUP         = 0x68E4CA; // void* __cdecl (uint32_t handle)
+    constexpr DWORD VA_CAST_PAYLOAD_LOGIC    = 0x4F3520; // void* __cdecl (void* entityPtr)
+    constexpr DWORD VA_PAYLOAD_GET_OFF_BASE  = 0x57F640; // PayloadLogicEntity::GetVisualOffset (shared by 9/11 subclasses)
     constexpr DWORD VA_TEXT3D_UPDATE         = 0x5FB4F0; // HRESULT __stdcall (Text3DEntity* self, void* msg)
     constexpr DWORD VA_HEALTH_TEXT3D_UPDATE  = 0x5EC860; // HRESULT __stdcall (HealthText3DEntity* self, void* msg)
     constexpr DWORD VA_WEAPON_ACC_SET_ANIM   = 0x594D40; // void __thiscall (WeaponAccessoryEntity*, int32_t wormAnim, int32_t weapAnim, float time, float weight)
@@ -74,6 +77,8 @@ namespace {
     using FnWormSetVisualPos  = void(__fastcall*)(void* self, void* edx, void* logic, uint32_t renderTimeMs);
     using FnWormMarkerSetPos  = void(__fastcall*)(void* marker, void* edx, const Vec3* pos);
     using FnPayloadUpdatePos  = void(__fastcall*)(void* self, void* edx, uint32_t renderTimeMs);
+    using FnEntityLookup      = void*(__cdecl*)(uint32_t handle);
+    using FnCastPayloadLogic  = void*(__cdecl*)(void* entityPtr);
     using FnText3DUpdate      = HRESULT(__stdcall*)(void* self, void* msg);
     using FnWeaponAccSetAnim  = void(__fastcall*)(void* weaponAcc, void* edx, int32_t wormAnim, int32_t weapAnim, float animTime, float weight);
     using FnGfxSetAnimTime    = HRESULT(__fastcall*)(void* gfxInst, void* edx, int32_t animId, float animTime, float weight);
@@ -106,10 +111,13 @@ namespace {
     bool          g_hasHeadTrueAim         = false;
     uint32_t      g_lastHeadWormIdx        = 0xFFFFFFFFu;
     float         g_headEntryBlend         = 0.0f;
+    float         g_headEntryStartDist     = -1.0f;
     float         g_smoothSwayYaw          = 0.0f;
     float         g_smoothSwayPitch        = 0.0f;
     LARGE_INTEGER g_lastHeadFrameQpc{};
     float         g_aimPitchScale          = 0.0f; // Live mousePitchScale captured from AimService (0x5452C0)
+    float         g_aimPitchMin            = -1.48f; // Live weapon lower pitch limit from AimService (+0x68)
+    float         g_aimPitchMax            =  1.48f; // Live weapon upper pitch limit from AimService (+0x64)
     int           g_aimPitchClampDir       = 0;    // +1 if clamped for dy>0, -1 if clamped for dy<0, 0 if free
     bool          g_inText3DReproject      = false;
     bool          g_inSyncFirstPerson      = false;
@@ -121,6 +129,9 @@ namespace {
     Vec3          g_fpWeaponSavedRot{};
     CamPose       g_lastRenderedCamPose{};
     bool          g_hasPose                = false;
+    bool          g_inSceneCam             = false;
+    bool          g_camMouseAccepted       = true;
+    int           g_camMouseMissTicks      = 0;
     bool          g_sceneInterpActive      = false;
     bool          g_frameAlphaReady        = false;
     bool          g_poseAppliedToRenderCam = false;
@@ -133,7 +144,63 @@ namespace {
     float         g_frameAlpha             = 1.0f;
     LARGE_INTEGER g_qpcFreq{};
     LARGE_INTEGER g_lastTickQpc{};
-    double        g_tickIntervalSec        = 0.02; // 50 Hz default, auto-measured at runtime
+    double        g_tickPhaseQpcD          = 0.0;  // Lower-envelope phase-locked 50 Hz tick clock (eliminates 3/4-frame sawtooth)
+    double        g_phaseMinErrSec         = 1e9;
+    int           g_phaseErrCount          = 0;
+    uint32_t      g_lastLogicTimeMs        = 0;
+    bool          g_hasLogicTime           = false;
+    double        g_tickIntervalSec        = 0.02; // 50 Hz default
+
+    inline void ResetTickPhasePll(LARGE_INTEGER now, uint32_t logicTimeMs, bool hasTime) {
+        g_tickPhaseQpcD  = static_cast<double>(now.QuadPart);
+        g_phaseMinErrSec = 1e9;
+        g_phaseErrCount  = 0;
+        g_tickIntervalSec = 0.02;
+        if (hasTime) {
+            g_lastLogicTimeMs = logicTimeMs;
+            g_hasLogicTime    = true;
+        }
+    }
+
+    inline void StepTickPhasePll(LARGE_INTEGER now, uint32_t logicTimeMs) {
+        const double nowD     = static_cast<double>(now.QuadPart);
+        const double qpcFreqD = static_cast<double>(g_qpcFreq.QuadPart);
+        const uint32_t dtMs   = g_hasLogicTime ? (logicTimeMs - g_lastLogicTimeMs) : 20u;
+        const double stepSec  = (g_hasLogicTime && dtMs >= 5u && dtMs <= 100u)
+            ? static_cast<double>(dtMs) * 0.001
+            : 0.02;
+        g_lastLogicTimeMs = logicTimeMs;
+        g_hasLogicTime    = true;
+        g_tickIntervalSec = stepSec;
+
+        if (g_tickPhaseQpcD <= 0.0) {
+            g_tickPhaseQpcD  = nowD;
+            g_phaseMinErrSec = 1e9;
+            g_phaseErrCount  = 0;
+            return;
+        }
+
+        const double predQpc = g_tickPhaseQpcD + stepSec * qpcFreqD;
+        const double errSec  = (nowD - predQpc) / qpcFreqD;
+        if (errSec < 0.0 || errSec > 0.035) {
+            g_tickPhaseQpcD  = nowD;
+            g_phaseMinErrSec = 1e9;
+            g_phaseErrCount  = 0;
+            return;
+        }
+
+        g_tickPhaseQpcD = predQpc;
+        if (errSec < g_phaseMinErrSec) {
+            g_phaseMinErrSec = errSec;
+        }
+        if (++g_phaseErrCount >= 16) {
+            if (g_phaseMinErrSec > 0.0003 && g_phaseMinErrSec < 0.020) {
+                g_tickPhaseQpcD += (g_phaseMinErrSec - 0.0002) * 0.5 * qpcFreqD;
+            }
+            g_phaseMinErrSec = 1e9;
+            g_phaseErrCount  = 0;
+        }
+    }
 
     CamPose g_prevPose{};
     CamPose g_currPose{};
@@ -690,6 +757,8 @@ namespace {
         double   stepQpcD;
         Vec3     prevPos;
         Vec3     currPos;
+        Vec3     prevOff;
+        Vec3     currOff;
         Vec3     lastOutPos;
         bool     valid;
     };
@@ -1169,7 +1238,9 @@ namespace {
         g_nodeCache.ResetEpoch();
     }
 
-    // Computes a single unified alpha for the entire render frame so worms, camera, and scene objects stay in exact lockstep
+    // Computes a single unified alpha for the entire render frame so worms, camera, and scene objects stay in exact lockstep.
+    // Keeps scene/payload/worm interpolation active even during XSceneCamera flybys (e.g. helicopter airstrike) while leaving
+    // XSceneCamera itself completely untouched.
     inline void EnsureFrameAlpha() {
         if (g_frameAlphaReady) return;
         g_frameAlphaReady = true;
@@ -1177,14 +1248,14 @@ namespace {
         ++g_renderFrameId;
         if (g_renderFrameId == 0) g_renderFrameId = 1;
 
-        if (!g_enabled || !g_hasPose || g_qpcFreq.QuadPart <= 0) {
+        if (!g_enabled || (!g_hasPose && !g_inSceneCam) || g_qpcFreq.QuadPart <= 0) {
             g_frameAlpha        = 1.0f;
             g_sceneInterpActive = false;
             return;
         }
 
         BYTE* camMgr = *reinterpret_cast<BYTE**>(MemUtil::VaToPtr(VA_G_CAM_MANAGER));
-        if (!camMgr || *reinterpret_cast<void**>(camMgr + 0x2B4) != nullptr) {
+        if (!camMgr) {
             g_frameAlpha        = 1.0f;
             g_sceneInterpActive = false;
             return;
@@ -1192,11 +1263,14 @@ namespace {
 
         LARGE_INTEGER now{};
         QueryPerformanceCounter(&now);
-        double elapsedSec = static_cast<double>(now.QuadPart - g_lastTickQpc.QuadPart) /
+        const double originD = (g_tickPhaseQpcD > 0.0)
+            ? g_tickPhaseQpcD
+            : static_cast<double>(g_lastTickQpc.QuadPart);
+        double elapsedSec = (static_cast<double>(now.QuadPart) - originD) /
                             static_cast<double>(g_qpcFreq.QuadPart);
         double interval = std::clamp(g_tickIntervalSec, 0.010, 0.085);
         g_frameAlpha        = static_cast<float>(std::clamp(elapsedSec / interval, 0.0, 1.0));
-        g_sceneInterpActive = g_sceneHooksActive && (elapsedSec <= 0.20);
+        g_sceneInterpActive = g_sceneHooksActive && (elapsedSec >= -0.05) && (elapsedSec <= 0.20);
     }
 
     // --- Pre-Skinning Worm Visual Position Hook (0x005A00B0) ---
@@ -1285,9 +1359,38 @@ namespace {
         }
     }
 
+    // Exact read-only evaluation of PayloadLogicEntity::GetVisualOffset (0x57F640) used by 9/11 payload subclasses.
+    // Separating this quantized renderTimeMs barrel/launch offset from GetPos prevents out-of-phase 0.3-unit wobbles
+    // from poisoning the 20 ms step clock of discrete payloads (especially Homing Missile during ascent).
+    inline Vec3 EvalBasePayloadOffset(void* logic, uint32_t renderTimeMs) {
+        if (!logic) return { 0.0f, 0.0f, 0.0f };
+        void** vt = *reinterpret_cast<void***>(logic);
+        if (!vt || vt[13] != MemUtil::VaToPtr(VA_PAYLOAD_GET_OFF_BASE)) {
+            return { 0.0f, 0.0f, 0.0f };
+        }
+        const auto* lb = reinterpret_cast<const BYTE*>(logic);
+        const int32_t durMs = *reinterpret_cast<const int32_t*>(lb + 0xE8);
+        float t = 0.0f;
+        if (durMs > 0) {
+            const uint32_t startMs = *reinterpret_cast<const uint32_t*>(lb + 0xE4);
+            const uint32_t diff    = renderTimeMs - startMs;
+            t = std::clamp(static_cast<float>(static_cast<double>(diff) / static_cast<double>(durMs)), 0.0f, 1.0f);
+        }
+        const Vec3 endOff   = *reinterpret_cast<const Vec3*>(lb + 0xEC);
+        const Vec3 startOff = *reinterpret_cast<const Vec3*>(lb + 0xF8);
+        const Vec3 out{
+            endOff.x * t + startOff.x * (1.0f - t),
+            endOff.y * t + startOff.y * (1.0f - t),
+            endOff.z * t + startOff.z * (1.0f - t)
+        };
+        const float chk[3] = { out.x, out.y, out.z };
+        return IsFiniteN(chk, 3) ? out : Vec3{ 0.0f, 0.0f, 0.0f };
+    }
+
     // --- Pre-Skinning Payload Visual Position Hook (0x0057B3B0) ---
-    // Always calls exact vanilla orig_PayloadUpdatePos first (all 10 payload subclasses + barrel/ground offsets),
-    // then smoothly interpolates each projectile's 50 Hz position changes with a phase-locked 20ms QPC clock.
+    // Always calls exact vanilla orig_PayloadUpdatePos first (all 11 payload subclasses + barrel/ground offsets),
+    // separates out-of-phase GetVisualOffset from GetPos, and smoothly interpolates each projectile's 50 Hz steps
+    // with a phase-locked 20ms QPC clock.
     void __fastcall Hook_PayloadUpdatePos(void* self, void* edx, uint32_t renderTimeMs) {
         if (orig_PayloadUpdatePos) {
             orig_PayloadUpdatePos(self, edx, renderTimeMs);
@@ -1314,6 +1417,18 @@ namespace {
             return;
         }
 
+        void* logic = nullptr;
+        if (handle != 0xFFFFFFFFu) {
+            auto fnLookup = reinterpret_cast<FnEntityLookup>(MemUtil::VaToPtr(VA_ENTITY_LOOKUP));
+            auto fnCast   = reinterpret_cast<FnCastPayloadLogic>(MemUtil::VaToPtr(VA_CAST_PAYLOAD_LOGIC));
+            if (fnLookup && fnCast) {
+                void* rawEnt = fnLookup(handle);
+                if (rawEnt) logic = fnCast(rawEnt);
+            }
+        }
+        const Vec3 vanOff  = EvalBasePayloadOffset(logic, renderTimeMs);
+        const Vec3 basePos = VecSub(livePos, vanOff);
+
         LARGE_INTEGER nowQpc{};
         QueryPerformanceCounter(&nowQpc);
         const double nowD     = static_cast<double>(nowQpc.QuadPart);
@@ -1322,8 +1437,10 @@ namespace {
         const double ivTicks  = ivSec * qpcFreqD;
 
         if (slot->lastFrameId == 0) {
-            slot->prevPos     = livePos;
-            slot->currPos     = livePos;
+            slot->prevPos     = basePos;
+            slot->currPos     = basePos;
+            slot->prevOff     = vanOff;
+            slot->currOff     = vanOff;
             slot->lastOutPos  = livePos;
             slot->stepQpcD    = nowD;
             slot->lastFrameId = frameId;
@@ -1332,13 +1449,15 @@ namespace {
         }
         slot->lastFrameId = frameId;
 
-        float d2 = VecLenSq(VecSub(livePos, slot->currPos));
+        float d2 = VecLenSq(VecSub(basePos, slot->currPos));
         if (d2 > 1e-8f) {
             double dtSinceStepSec = (nowD - slot->stepQpcD) / qpcFreqD;
             if (dtSinceStepSec < 0.008) {
                 // Sub-tick or already high-FPS continuous update: snap cleanly without jitter
-                slot->prevPos    = livePos;
-                slot->currPos    = livePos;
+                slot->prevPos    = basePos;
+                slot->currPos    = basePos;
+                slot->prevOff    = vanOff;
+                slot->currOff    = vanOff;
                 slot->lastOutPos = livePos;
                 slot->stepQpcD   = nowD;
                 slot->valid      = false;
@@ -1356,7 +1475,9 @@ namespace {
             }
 
             slot->prevPos = slot->currPos;
-            slot->currPos = livePos;
+            slot->currPos = basePos;
+            slot->prevOff = slot->currOff;
+            slot->currOff = vanOff;
             // Allow fast rockets / falling Concrete Donkey (up to 250 units per 20ms tick), reject teleports
             slot->valid = (d2 <= (250.0f * 250.0f));
         }
@@ -1364,9 +1485,11 @@ namespace {
         if (slot->valid) {
             double elapsedSec = (nowD - slot->stepQpcD) / qpcFreqD;
             float a = static_cast<float>(std::clamp(elapsedSec / ivSec, 0.0, 1.0));
+            const Vec3 pPrev = VecAdd(slot->prevPos, slot->prevOff);
+            const Vec3 pCurr = VecAdd(slot->currPos, slot->currOff);
             Vec3 interp = (a < 0.999f)
-                ? VecLerp(slot->prevPos, slot->currPos, a)
-                : slot->currPos;
+                ? VecLerp(pPrev, pCurr, a)
+                : pCurr;
             slot->lastOutPos = interp;
             *outPos = interp;
         }
@@ -1645,11 +1768,9 @@ namespace {
         return *reinterpret_cast<const uint16_t*>(b);
     }
 
-    void QueryBindingInvertFlags(BYTE* camMgr, DWORD msgVarVa, bool& outInvertX, bool& outInvertY);
+    bool QueryBindingInvertFlags(BYTE* camMgr, DWORD msgVarVa, bool& outInvertX, bool& outInvertY);
 
     void __fastcall Hook_AimPitchMouse(void* self, void* edx, int dy) {
-        float prevPitch = 0.0f;
-        bool  hasPrev   = false;
         if (self) {
             const auto* sb = reinterpret_cast<const BYTE*>(self);
             void* prop = *reinterpret_cast<void* const*>(sb + 0x34);
@@ -1657,8 +1778,12 @@ namespace {
             if (s > 1e-6f && s < 1.0f) {
                 g_aimPitchScale = s;
             }
-            prevPitch = *reinterpret_cast<const float*>(sb + 0x60);
-            hasPrev   = std::isfinite(prevPitch);
+            const float pMax = *reinterpret_cast<const float*>(sb + 0x64);
+            const float pMin = *reinterpret_cast<const float*>(sb + 0x68);
+            if (std::isfinite(pMin) && std::isfinite(pMax) && pMin < pMax) {
+                g_aimPitchMin = std::clamp(pMin, -1.48f,  1.48f);
+                g_aimPitchMax = std::clamp(pMax, g_aimPitchMin + 0.01f, 1.48f);
+            }
         }
         if (g_predictEnabled && dy != 0) {
             BYTE* camMgr = *reinterpret_cast<BYTE**>(MemUtil::VaToPtr(VA_G_CAM_MANAGER));
@@ -1669,11 +1794,14 @@ namespace {
         if (orig_AimPitchMouse) {
             orig_AimPitchMouse(self, edx, dy);
         }
-        if (self && hasPrev && dy != 0) {
-            float curPitch = *reinterpret_cast<const float*>(reinterpret_cast<const BYTE*>(self) + 0x60);
-            if (std::isfinite(curPitch)) {
-                if (std::fabs(curPitch - prevPitch) < 1e-6f) {
-                    g_aimPitchClampDir = (dy > 0) ? +1 : -1;
+        if (self && dy != 0) {
+            const auto* sb = reinterpret_cast<const BYTE*>(self);
+            const float rawPitch = *reinterpret_cast<const float*>(sb + 0x60);
+            if (std::isfinite(rawPitch)) {
+                if (rawPitch <= g_aimPitchMin + 1e-4f && dy > 0) {
+                    g_aimPitchClampDir = +1;
+                } else if (rawPitch >= g_aimPitchMax - 1e-4f && dy < 0) {
+                    g_aimPitchClampDir = -1;
                 } else {
                     g_aimPitchClampDir = 0;
                 }
@@ -1743,7 +1871,7 @@ namespace {
         return begin[idx];
     }
 
-    void QueryBindingInvertFlags(BYTE* camMgr, DWORD msgVarVa, bool& outInvertX, bool& outInvertY);
+    bool QueryBindingInvertFlags(BYTE* camMgr, DWORD msgVarVa, bool& outInvertX, bool& outInvertY);
 
     struct HeadLiveState {
         uint32_t wormIdx;
@@ -1828,7 +1956,7 @@ namespace {
 
         out.wormIdx   = wormIdx;
         out.aimYaw    = WrapPi(liveYaw);
-        out.aimPitch  = std::clamp(livePitch, -1.48f, 1.48f);
+        out.aimPitch  = std::clamp(livePitch, g_aimPitchMin, g_aimPitchMax);
         out.swayYaw   = swayYaw;
         out.swayPitch = swayPitch;
         out.zoom      = zoom;
@@ -1836,28 +1964,28 @@ namespace {
         return true;
     }
 
-    void QueryBindingInvertFlags(BYTE* camMgr, DWORD msgVarVa, bool& outInvertX, bool& outInvertY) {
+    // Returns true iff msgVarVa is currently bound in an active UI input layer (prevents predicting mouse orbit
+    // when the game has locked the camera after a turn ends, during AI turns, pause, or weapon panel).
+    bool QueryBindingInvertFlags(BYTE* camMgr, DWORD msgVarVa, bool& outInvertX, bool& outInvertY) {
         outInvertX = false;
         outInvertY = false;
-        if (!camMgr) return;
+        if (!camMgr) return false;
 
         auto fnNoInv = reinterpret_cast<FnCamMgrNoInvert>(MemUtil::VaToPtr(VA_CAMMGR_NO_INVERT));
-        if (fnNoInv && fnNoInv(camMgr, nullptr)) {
-            return;
-        }
+        const bool noInvert = (fnNoInv && fnNoInv(camMgr, nullptr));
 
         const uint16_t targetId = ReadCachedMsgId(MemUtil::VaToPtr(msgVarVa));
-        if (targetId == 0xFFFFu) return;
+        if (targetId == 0xFFFFu) return false;
 
         const BYTE* uiMgr = *reinterpret_cast<const BYTE* const*>(MemUtil::VaToPtr(VA_G_UI_MANAGER));
-        if (!uiMgr) return;
+        if (!uiMgr) return false;
 
         const uint32_t layerStart = *reinterpret_cast<const uint32_t*>(uiMgr + 0xDC);
         const uint32_t layerEnd   = *reinterpret_cast<const uint32_t*>(uiMgr + 0xE0);
-        if (layerStart > layerEnd || (layerEnd - layerStart) > 64u) return;
+        if (layerStart > layerEnd || (layerEnd - layerStart) > 64u) return false;
 
         const auto* arrHolder = *reinterpret_cast<const BYTE* const* const*>(uiMgr + 0xE4);
-        if (!arrHolder || !*arrHolder) return;
+        if (!arrHolder || !*arrHolder) return false;
         const BYTE* layerBase = *arrHolder;
 
         const bool ignoreLayerMask = (((*reinterpret_cast<const BYTE*>(uiMgr + 0x75)) >> 2) & 1u) != 0u;
@@ -1874,12 +2002,15 @@ namespace {
                 if (!binding) continue;
                 if (*reinterpret_cast<const uint32_t*>(binding + 8) != 3u) continue;
                 if (ReadCachedMsgId(binding) == targetId) {
-                    outInvertX = (binding[0x0C] != 0u);
-                    outInvertY = (binding[0x0D] != 0u);
-                    return;
+                    if (!noInvert) {
+                        outInvertX = (binding[0x0C] != 0u);
+                        outInvertY = (binding[0x0D] != 0u);
+                    }
+                    return true;
                 }
             }
         }
+        return false;
     }
 
     PredDelta ComputePredictionDelta(BYTE* camMgr, const CamPose& refPose, double scaledX, double scaledY) {
@@ -1935,6 +2066,13 @@ namespace {
         }
 
         if (vt == vtDefCam) {
+            if (!g_camMouseAccepted) return out;
+
+            bool invX = false, invY = false;
+            if (!QueryBindingInvertFlags(camMgr, VA_MSG_CAMERA_MOVED, invX, invY)) {
+                return out;
+            }
+
             const auto* props = reinterpret_cast<const BYTE*>(
                 ReadPropPtr(*reinterpret_cast<void* const*>(camBytes + 0xA0)));
             if (!props) return out;
@@ -1967,8 +2105,6 @@ namespace {
             // ZCamUpdate executes 2 passes of CamDamping per 50 Hz tick
             const float kDef        = 1.0f - (1.0f - dampPos) * (1.0f - dampPos);
 
-            bool invX = false, invY = false;
-            QueryBindingInvertFlags(camMgr, VA_MSG_CAMERA_MOVED, invX, invY);
             const double dxCam = invX ? -scaledX : scaledX;
             const double dyCam = invY ? -scaledY : scaledY;
 
@@ -2058,8 +2194,24 @@ namespace {
         PredDelta bakedPred{ PredKind::None, 0.0f, 0.0f, -1.45f, 1.45f };
         if (g_enabled && g_predictEnabled) {
             WumMouseFix::ConsumeTickMatchPixels(bakedX, bakedY);
+            BYTE* preCamMgr = *reinterpret_cast<BYTE**>(MemUtil::VaToPtr(VA_G_CAM_MANAGER));
+            if (preCamMgr) {
+                const int32_t camDx = *reinterpret_cast<const int32_t*>(preCamMgr + 0x218);
+                const int32_t camDy = *reinterpret_cast<const int32_t*>(preCamMgr + 0x21C);
+                if (camDx != 0 || camDy != 0) {
+                    g_camMouseAccepted  = true;
+                    g_camMouseMissTicks = 0;
+                } else if (std::fabs(bakedX) + std::fabs(bakedY) >= 4.0) {
+                    void* ac = GetActiveCameraObj(preCamMgr);
+                    const uintptr_t vtDef = reinterpret_cast<uintptr_t>(MemUtil::VaToPtr(VA_VTABLE_DEFAULT_CAM));
+                    if (ac && *reinterpret_cast<const uintptr_t*>(ac) == vtDef) {
+                        if (++g_camMouseMissTicks >= 2) {
+                            g_camMouseAccepted = false;
+                        }
+                    }
+                }
+            }
             if (g_hasPose && (std::fabs(bakedX) > 1e-6 || std::fabs(bakedY) > 1e-6)) {
-                BYTE* preCamMgr = *reinterpret_cast<BYTE**>(MemUtil::VaToPtr(VA_G_CAM_MANAGER));
                 bakedPred = ComputePredictionDelta(preCamMgr, g_currPose, bakedX, bakedY);
             }
         }
@@ -2070,6 +2222,7 @@ namespace {
         BYTE* camMgr = *reinterpret_cast<BYTE**>(MemUtil::VaToPtr(VA_G_CAM_MANAGER));
         if (!camMgr) {
             g_hasPose                = false;
+            g_inSceneCam             = false;
             g_hasHeadTrueAim         = false;
             g_wasPrimaryCamInControl = false;
             g_sceneInterpActive      = false;
@@ -2080,17 +2233,44 @@ namespace {
             return hr;
         }
         void* sceneCam = *reinterpret_cast<void**>(camMgr + 0x2B4);
+        const uint32_t logicTimeMs = static_cast<uint32_t>(reinterpret_cast<uintptr_t>(msg));
         if (sceneCam != nullptr) {
+            // XSceneCamera (e.g. helicopter airstrike flyby / cutscenes) already updates the camera at display FPS.
+            // Keep camera pose interpolation OFF, but keep the 50 Hz scene tick clock alive so falling rockets,
+            // worms, and scene objects continue interpolating smoothly at full FPS.
             g_hasPose                = false;
             g_hasHeadTrueAim         = false;
             g_wasPrimaryCamInControl = false;
-            g_sceneInterpActive      = false;
-            g_frameAlphaReady        = false;
-            ClearNodeCaches();
             WumMouseFix::SetAimQueueTracking(false);
             WumMouseFix::ResetPendingMatchPixels();
+
+            LARGE_INTEGER nowSc{};
+            QueryPerformanceCounter(&nowSc);
+            if (!g_inSceneCam) {
+                g_inSceneCam  = true;
+                g_lastTickQpc = nowSc;
+                ResetTickPhasePll(nowSc, logicTimeMs, true);
+                AdvanceLogicTick();
+            } else {
+                double dtSc = static_cast<double>(nowSc.QuadPart - g_lastTickQpc.QuadPart) /
+                              static_cast<double>(g_qpcFreq.QuadPart);
+                if (dtSc > 0.25) {
+                    ClearNodeCaches();
+                }
+                if (dtSc >= 0.004) {
+                    StepTickPhasePll(nowSc, logicTimeMs);
+                    g_lastTickQpc = nowSc;
+                    AdvanceLogicTick();
+                } else {
+                    g_lastTickQpc     = nowSc;
+                    ResetTickPhasePll(nowSc, logicTimeMs, true);
+                    g_frameAlphaReady = false;
+                }
+            }
             return hr;
         }
+        const bool wasSceneCam = g_inSceneCam;
+        g_inSceneCam = false;
 
         void* xcam = GetRenderXCam();
         CamPose newPose{};
@@ -2109,6 +2289,8 @@ namespace {
         if (!primaryNow || !g_wasPrimaryCamInControl) {
             // Reset any mouse deltas accumulated while an override camera (crate/damage/event) had control
             WumMouseFix::ResetPendingMatchPixels();
+            g_camMouseAccepted  = true;
+            g_camMouseMissTicks = 0;
             if (!primaryNow) {
                 g_hasHeadTrueAim = false;
                 WumMouseFix::SetAimQueueTracking(false);
@@ -2124,25 +2306,30 @@ namespace {
         const bool hasHeadNow = g_predictEnabled && ReadHeadCamLiveState(camMgr, false, headNow);
 
         auto resetHeadSession = [&]() {
-            g_hasHeadTrueAim   = hasHeadNow;
-            g_lastHeadWormIdx  = hasHeadNow ? headNow.wormIdx : 0xFFFFFFFFu;
-            g_headEntryBlend   = 0.0f;
-            g_smoothSwayYaw    = hasHeadNow ? headNow.swayYaw   : 0.0f;
-            g_smoothSwayPitch  = hasHeadNow ? headNow.swayPitch : 0.0f;
-            g_lastHeadFrameQpc = now;
-            g_aimPitchClampDir = 0;
+            g_hasHeadTrueAim     = hasHeadNow;
+            g_lastHeadWormIdx    = hasHeadNow ? headNow.wormIdx : 0xFFFFFFFFu;
+            g_headEntryBlend     = 0.0f;
+            g_headEntryStartDist = -1.0f;
+            g_smoothSwayYaw      = hasHeadNow ? headNow.swayYaw   : 0.0f;
+            g_smoothSwayPitch    = hasHeadNow ? headNow.swayPitch : 0.0f;
+            g_lastHeadFrameQpc   = now;
+            g_aimPitchClampDir   = 0;
             WumMouseFix::SetAimQueueTracking(hasHeadNow);
         };
 
         if (!g_hasPose) {
-            g_prevPose        = newPose;
-            g_currPose        = newPose;
-            g_lastTickQpc     = now;
-            g_lastCamIdx      = camIdx;
-            g_tickIntervalSec = 0.02;
-            g_hasPose         = true;
+            g_prevPose    = newPose;
+            g_currPose    = newPose;
+            g_lastTickQpc = now;
+            g_lastCamIdx  = camIdx;
+            if (wasSceneCam) {
+                StepTickPhasePll(now, logicTimeMs);
+            } else {
+                ResetTickPhasePll(now, logicTimeMs, true);
+            }
+            g_hasPose = true;
             resetHeadSession();
-            ClearNodeCaches();
+            if (!wasSceneCam) ClearNodeCaches();
             WumMouseFix::ResetPendingMatchPixels();
             AdvanceLogicTick();
             return hr;
@@ -2161,6 +2348,7 @@ namespace {
             g_currPose    = newPose;
             g_lastTickQpc = now;
             g_lastCamIdx  = camIdx;
+            ResetTickPhasePll(now, logicTimeMs, true);
             resetHeadSession();
             WumMouseFix::ResetPendingMatchPixels();
             AdvanceLogicTick();
@@ -2178,13 +2366,12 @@ namespace {
             g_currPose        = newPose;
             g_lastTickQpc     = now;
             g_lastCamIdx      = camIdx;
+            ResetTickPhasePll(now, logicTimeMs, true);
             g_frameAlphaReady = false;
             return hr;
         }
 
-        if (dtSec >= 0.010 && dtSec <= 0.085) {
-            g_tickIntervalSec = g_tickIntervalSec * 0.85 + dtSec * 0.15;
-        }
+        StepTickPhasePll(now, logicTimeMs);
 
         // Continuity-preserving start pose for DefaultCam Stage 2
         g_prevPose = (g_predictEnabled && bakedPred.kind == PredKind::DefaultOrbit)
@@ -2317,16 +2504,23 @@ namespace {
         if (orig_ApplyRenderCamera) {
             orig_ApplyRenderCamera(camMgr, edx);
         }
-        if (!g_enabled || !g_hasPose || !camMgr || g_qpcFreq.QuadPart <= 0) {
+        if (!g_enabled || !camMgr || g_qpcFreq.QuadPart <= 0) {
             g_sceneInterpActive = false;
             return;
         }
 
         if (*reinterpret_cast<void**>(reinterpret_cast<BYTE*>(camMgr) + 0x2B4) != nullptr) {
-            g_hasPose           = false;
+            // XSceneCamera (helicopter airstrike / cutscenes): do not touch XCamera, keep scene/payload interp active
+            g_hasPose    = false;
+            g_inSceneCam = true;
+            EnsureFrameAlpha();
+            ApplyMarkerInterpolation();
+            ReprojectText3DEntities();
+            return;
+        }
+
+        if (!g_hasPose) {
             g_sceneInterpActive = false;
-            g_frameAlphaReady   = false;
-            ClearNodeCaches();
             return;
         }
 
@@ -2344,6 +2538,7 @@ namespace {
             g_prevPose = livePose;
             g_currPose = livePose;
             QueryPerformanceCounter(&g_lastTickQpc);
+            ResetTickPhasePll(g_lastTickQpc, 0, false);
             return;
         }
 
@@ -2369,10 +2564,15 @@ namespace {
         }
 
         // Check if HeadCam live invariant aim is active:
-        // 1) Keep vanilla smooth fly-in while camera travels from 3rd-person to worm head (headDist > 1.5).
-        // 2) Once arrived at worm head, gently ease g_headEntryBlend 0->1 over ~160 ms (zero centering snap!).
-        // 3) Separate instant mouse aim (worm->aimYaw + ctrlWorm->e4*20*zoom + unpushed RawInput) from
+        // 1) Blend view direction smoothly toward (aimYaw, aimPitch) SIMULTANEOUSLY with the 3rd->1st person fly-in
+        //    so aiming happens in one continuous swoop (no centering snap, no 2-stage "look straight then tilt").
+        // 2) Separate instant mouse aim (worm->aimYaw + ctrlWorm->e4*20*zoom + unpushed RawInput) from
         //    20 Hz sniper breathing sway (worm->extraYaw/extraPitch), smoothing ONLY the sway at display FPS.
+        const bool baseMoved = frustumChanged ||
+            !VecNearlyEq(g_prevPose.pos, g_currPose.pos, 1e-4f) ||
+            !VecNearlyEq(g_prevPose.lookAt, g_currPose.lookAt, 1e-4f) ||
+            !VecNearlyEq(g_prevPose.up, g_currPose.up, 1e-4f);
+
         HeadLiveState headLive{};
         bool hasHeadInstant = false;
         float headWeight = 0.0f;
@@ -2393,11 +2593,21 @@ namespace {
             g_smoothSwayYaw   += (headLive.swayYaw   - g_smoothSwayYaw)   * swayAlpha;
             g_smoothSwayPitch += (headLive.swayPitch - g_smoothSwayPitch) * swayAlpha;
 
-            const float headDist = VecLen(VecSub(g_currPose.pos, headLive.headPos));
-            if (headDist <= 1.5f) {
-                g_headEntryBlend = std::min(1.0f, g_headEntryBlend + static_cast<float>(frameDt / 0.16));
+            const Vec3 estPos = baseMoved ? VecLerp(g_prevPose.pos, g_currPose.pos, g_frameAlpha) : g_currPose.pos;
+            const float liveDist = VecLen(VecSub(estPos, headLive.headPos));
+            if (g_headEntryStartDist < 0.0f) {
+                g_headEntryStartDist = liveDist;
+            }
+
+            if (liveDist <= 1.2f) {
+                g_headEntryBlend = std::min(1.0f, g_headEntryBlend + static_cast<float>(frameDt / 0.08));
+            } else if (g_headEntryStartDist > 2.5f) {
+                const float distProg = 1.0f - std::clamp((liveDist - 0.6f) / (g_headEntryStartDist - 0.6f), 0.0f, 1.0f);
+                const float maxStep  = static_cast<float>(frameDt / 0.10);
+                const float desired  = std::max(g_headEntryBlend, distProg);
+                g_headEntryBlend     = std::min(1.0f, std::min(desired, g_headEntryBlend + maxStep));
             } else {
-                g_headEntryBlend = 0.0f;
+                g_headEntryBlend = std::min(1.0f, g_headEntryBlend + static_cast<float>(frameDt / 0.12));
             }
             headWeight     = g_headEntryBlend * g_headEntryBlend * (3.0f - 2.0f * g_headEntryBlend);
             hasHeadInstant = (headWeight > 0.001f);
@@ -2405,11 +2615,6 @@ namespace {
 
         const bool hasLiveDefPred = (livePred.kind == PredKind::DefaultOrbit) &&
                                     (std::fabs(livePred.dYaw) >= 1e-6f || std::fabs(livePred.dPitch) >= 1e-6f);
-
-        const bool baseMoved = frustumChanged ||
-            !VecNearlyEq(g_prevPose.pos, g_currPose.pos, 1e-4f) ||
-            !VecNearlyEq(g_prevPose.lookAt, g_currPose.lookAt, 1e-4f) ||
-            !VecNearlyEq(g_prevPose.up, g_currPose.up, 1e-4f);
 
         if (!baseMoved && !hasLiveDefPred && !hasHeadInstant) {
             g_lastRenderedCamPose    = g_currPose;
@@ -2500,10 +2705,13 @@ namespace SmoothCamera {
         g_hasHeadTrueAim         = false;
         g_lastHeadWormIdx        = 0xFFFFFFFFu;
         g_headEntryBlend         = 0.0f;
+        g_headEntryStartDist     = -1.0f;
         g_smoothSwayYaw          = 0.0f;
         g_smoothSwayPitch        = 0.0f;
         g_lastHeadFrameQpc.QuadPart = 0;
         g_aimPitchScale          = 0.0f;
+        g_aimPitchMin            = -1.48f;
+        g_aimPitchMax            =  1.48f;
         g_aimPitchClampDir       = 0;
         g_inText3DReproject      = false;
         g_inSyncFirstPerson      = false;
@@ -2513,6 +2721,14 @@ namespace SmoothCamera {
         g_fpWormRootNode         = nullptr;
         g_fpWeapRootNode         = nullptr;
         g_hasPose                = false;
+        g_inSceneCam             = false;
+        g_tickPhaseQpcD          = 0.0;
+        g_phaseMinErrSec         = 1e9;
+        g_phaseErrCount          = 0;
+        g_lastLogicTimeMs        = 0;
+        g_hasLogicTime           = false;
+        g_camMouseAccepted       = true;
+        g_camMouseMissTicks      = 0;
         g_sceneInterpActive      = false;
         g_frameAlphaReady        = false;
         g_poseAppliedToRenderCam = false;
